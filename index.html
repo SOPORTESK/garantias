@@ -6274,20 +6274,19 @@ async function saveUser() {
       }
       showToast('Usuario actualizado', 'success', nombre + ' ' + apellido);
     } else {
-      // ── Crear usuario en Supabase Auth ──
-      const r = await fetch(SB_URL + '/auth/v1/admin/users', {
+      if (!authToken) throw new Error('Sesión expirada. Vuelve a iniciar sesión.');
+      // ── Crear usuario y perfil vía Edge Function (service_role en servidor) ──
+      const r = await fetch(SB_URL + '/functions/v1/admin-create-user', {
         method: 'POST',
-        headers: { 'apikey': SB_KEY, 'Authorization': 'Bearer ' + authToken, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email: correo, password, email_confirm: true })
+        headers: {
+          'apikey': SB_KEY,
+          'Authorization': 'Bearer ' + authToken,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({ email: correo, password, nombre, apellido, rol })
       });
-      const data = await r.json();
-      if (!r.ok) throw new Error(data.message || data.msg || 'Error al crear usuario');
-      // ── Crear perfil ──
-      await fetch(SB_URL + '/rest/v1/perfiles', {
-        method: 'POST',
-        headers: { 'apikey': SB_KEY, 'Authorization': 'Bearer ' + (authToken || SB_KEY), 'Content-Type': 'application/json', 'Prefer': 'return=minimal' },
-        body: JSON.stringify({ id: data.id, nombre, apellido, correo, rol })
-      });
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(data.error || data.message || data.msg || 'Error al crear usuario');
       showToast('Usuario creado', 'success', correo);
     }
     closeUserModal();
