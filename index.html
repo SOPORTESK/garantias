@@ -6275,19 +6275,100 @@ async function saveUser() {
       showToast('Usuario actualizado', 'success', nombre + ' ' + apellido);
     } else {
       if (!authToken) throw new Error('Sesión expirada. Vuelve a iniciar sesión.');
-      // ── Crear usuario y perfil vía Edge Function (service_role en servidor) ──
-      const r = await fetch(SB_URL + '/functions/v1/admin-create-user', {
-        method: 'POST',
-        headers: {
-          'apikey': SB_KEY,
-          'Authorization': 'Bearer ' + authToken,
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify({ email: correo, password, nombre, apellido, rol })
-      });
-      const data = await r.json().catch(() => ({}));
-      if (!r.ok) throw new Error(data.error || data.message || data.msg || 'Error al crear usuario');
-      showToast('Usuario creado', 'success', correo);
+      // ── 1) Intentar vía Edge Function (service_role en servidor) ──
+      let edgeMissing = false;
+      try {
+        const r = await fetch(SB_URL + '/functions/v1/admin-create-user', {
+          method: 'POST',
+          headers: {
+            'apikey': SB_KEY,
+            'Authorization': 'Bearer ' + authToken,
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({ email: correo, password, nombre, apellido, rol })
+        });
+        if (r.status === 404) {
+          edgeMissing = true;
+        } else {
+          const data = await r.json().catch(() => ({}));
+          if (!r.ok) throw new Error(data.error || data.message || data.msg || 'Error al crear usuario');
+          showToast('Usuario creado', 'success', correo);
+        }
+      } catch (edgeErr) {
+        // Si la Edge Function aún no está desplegada, el preflight CORS 404 lanza TypeError
+        if (edgeErr instanceof TypeError) {
+          edgeMissing = true;
+        } else {
+          throw edgeErr;
+        }
+      }
+
+      // ── 2) Fallback temporal vía /auth/v1/signup si la Edge Function no existe aún ──
+      // No toca authToken, currentUser ni localStorage (mantiene la sesión del admin).
+      if (edgeMissing) {
+        const finalRol = isSuperAdmin() ? rol : 'usuario';
+        const sr = await fetch(SB_URL + '/auth/v1/signup', {
+          method: 'POST',
+          headers: { 'apikey': SB_KEY, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email: correo, password, data: { nombre, apellido } })
+        });
+        const sdata = await sr.json().catch(() => ({}));
+        if (!sr.ok) {
+          throw new Error(sdata.error_description || sdata.msg || sdata.message || 'Error al crear usuario');
+        }
+        const newUser = sdata.user || sdata;
+        const newUserId = newUser?.id;
+        if (!newUserId) {
+          throw new Error('No se pudo obtener el ID del usuario creado.');
+        }
+        if (Array.isArray(newUser.identities) && newUser.identities.length === 0) {
+          throw new Error('Este correo ya está registrado.');
+        }
+        const perfilPayload = { id: newUserId, nombre, apellido, correo, rol: finalRol };
+        let pr = await fetch(SB_URL + '/rest/v1/perfiles', {
+          method: 'POST',
+          headers: {
+            'apikey': SB_KEY,
+            'Authorization': 'Bearer ' + authToken,
+            'Content-Type': 'application/json',
+            'Prefer': 'resolution=merge-duplicates,return=minimal'
+          },
+          body: JSON.stringify(perfilPayload)
+        });
+        if (!pr.ok && sdata.access_token) {
+          pr = await fetch(SB_URL + '/rest/v1/perfiles', {
+            method: 'POST',
+            headers: {
+              'apikey': SB_KEY,
+              'Authorization': 'Bearer ' + sdata.access_token,
+              'Content-Type': 'application/json',
+              'Prefer': 'resolution=merge-duplicates,return=minimal'
+            },
+            body: JSON.stringify({ ...perfilPayload, rol: 'usuario' })
+          });
+          if (pr.ok && finalRol === 'admin') {
+            await fetch(SB_URL + '/rest/v1/perfiles?id=eq.' + newUserId, {
+              method: 'PATCH',
+              headers: {
+                'apikey': SB_KEY,
+                'Authorization': 'Bearer ' + authToken,
+                'Content-Type': 'application/json',
+                'Prefer': 'return=minimal'
+              },
+              body: JSON.stringify({ rol: finalRol })
+            });
+          }
+        }
+        if (!pr.ok) {
+          const perr = await pr.json().catch(() => ({}));
+          throw new Error(perr.message || 'Usuario creado en Auth, pero falló al guardar el perfil.');
+        }
+        if (!sdata.access_token) {
+          showToast('Usuario creado', 'success', correo + ' (debe confirmar correo si está requerido)');
+        } else {
+          showToast('Usuario creado', 'success', correo);
+        }
+      }
     }
     closeUserModal();
     adminLoadUsers();
